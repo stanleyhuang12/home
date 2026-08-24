@@ -1,10 +1,11 @@
 # A primer on feature attribution for autoregressive language models 
 
 $\textbf{Introduction.}$
-In this blog article, I aim to synthesize, and reconstitute all my learnings of feature attribution in the summer of ’26 into my own mental framework. As part of this synthesis process, I chose to not use LLMs to plan or write this article. I wanted to practice choosing, framing, and establishing context that I thought was important. 
+In this blog article, I aim to synthesize, and reconstitute all my studies on feature attribution in the summer of ’26 into my own mental framework. As part of this synthesis, I chose not use LLMs to conduct literature review, draft, conceptualize, or synthesize any of these ideas. Whenever LLMs were used, they played a minimal role in revision. I wanted to practice choosing, framing, and establishing context that I thought was important. 
 
-
-- An overview of the differences between explainable AI and the modernized version of attributional interpretability. 
+This primer provides an overview of feature attribution: 
+- An overview of the goals of feature attribution 
+- A discussion of the modernized version of feature attribution with respects to attributional interpretability
 - Aim to describe the broad of feature attribution methods for autoregressive language models, attribution contract.
 - Aim to show an example of a few methods and describe how it works intuitively
 
@@ -84,12 +85,13 @@ Let's see how this works in practice. We'll be using HuggingFace's transformer l
 6. Normalize each contribution from attention and MLP component by the inflow of the residual bypass connections
 7. Aggregate token interactions layerwise (via averaging or weighting based on proportion of MLP contribution to residual bypass connections)
    
-   
+
 ```python
 import torch 
 from dataclasses import dataclass 
 from transformers import AutoModelForCausalLM, AutoTokenizer
 from typing import Optional
+import contextlib
 
 # Assuming x and y are is (L, N, d_model) 
 def compute_proximity(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
@@ -105,6 +107,33 @@ class FlashTrace:
     outputs: Optional[str] 
     model_name: str # HuggingFace model 
 
+    @contextlib.contextmanager
+    def _cache_component_contributions(self): 
+        """
+        Register Pytorch hooks to capture specific component contributions (namely, the MLP contributions).
+        """
+        store = {} # outputs of MLP component (also MLP write)
+        store2 = {} # inputs to MLP component (also x^mid)
+        handles = [] 
+
+        def hook_factory(layer_idx): 
+            def hook_fn(modules, inputs, outputs): ## Later, the `register_forward_hook` takes a callable that intercepts inputs/outputs and performs some operations; returning a value actually modifies the computation so we don't return anything.  
+                store[f"mlp_{layer_idx}"] = outputs.detach().clone()
+                store2[f"mlp_pre_{layer_idx}"] = inputs.detach().clone()
+            return hook_fn  
+        
+        try: 
+            for layer in range(len(self.model.layers)): 
+                handle = self.model.model.layers.mlp.register_forward_hook(hook=hook_factory(layer))
+                handles.append(handle)
+                # register MLP pre forward hook (i.e., cache the inputs)
+            yield store, store2 
+
+        finally: 
+            for handle in handles: 
+                handle.remove()
+            print(f"Cleaned up the registered handles.")
+
     def _load_model(self): 
         """Load HuggingFace model."""
         self.model = AutoModelForCausalLM.from_pretrained(self.model_name) 
@@ -119,24 +148,28 @@ class FlashTrace:
         """
         Capture input embeddings of the model.
         """
-        self.init_embeddings = self.model.get_input_embeddings()(self.input_tokens) # Note that `.get_input_embeddings` returns W_embed and nn.Parameter which takes input tokens and maps to their respective input embeddings
+        self.init_embeddings = self.model.get_input_embeddings()(self.input_tokens) # Note that `.get_input_embeddings` returns W_embed, a torch parameter module which takes input tokens and maps to their respective input embeddings.
 
     def generate(self, input_tokens, max_new_tokens=20, use_cache=True, cache_implementation="quantized"): 
         """
         Generate responses and cache attention and internal activations 
         """
-        out = self.model.generate(
-                input_tokens,  
-                max_new_tokens=max_new_tokens, # new tokens to generate 
-                use_cache=use_cache, # caches key value matrices to speed up decoding 
-                cache_implementation=cache_implementation,
-                output_attention=True, # cache (L, H, N, N) matrix 
-                output_hidden_states=True, # cache (L, N, d),
-        )
-        
+        with _cache_component_contributions() as mlp_cache, x_mid_cache: 
+            out = self.model.generate(
+                    input_tokens,  
+                    max_new_tokens=max_new_tokens, # new tokens to generate 
+                    use_cache=use_cache, # caches key value matrices to speed up decoding 
+                    cache_implementation=cache_implementation,
+                    output_attention=True, # cache (L, H, N, N) matrix 
+                    output_hidden_states=True, # cache (L, N, d),
+            )
+            self.mlp_cache = mlp_cache 
+            self.x_mid_cache = x_mid_cache 
+
         return out.attention, out.hidden_states
 ```
 Now, we compute the attention-weighted value vectors. Practically, this may be more challenging since materializing the full $(L, H, N, N)$ matrix can be extremely memory-intensive but unavoidable. It might be worth batching the computation of the OV circuit by iterating through the model parameters to computing the $XW_{V}W_{O}$ and deleting the unused weights to prevent excessive peak memory.[^2]
+
 ```python
     def compute_OV_circuit(self):
         """
@@ -162,6 +195,29 @@ Now, we compute the attention-weighted value vectors. Practically, this may be m
 
         full_contribs = torch.stack(contribs.view(num_heads, -1, d_model), dim=0)
         return full_contribs 
+
+    def compute_x_mid(self) -> torch.Tensor: 
+        """
+        Takes the x_mid store dictionary and organize into a tensor object. 
+        """
+        x_mid = []
+
+        for _, x in sorted(self.x_mid_cache.items()): 
+            x_mid.append(torch.tensor(x))
+        
+        self.x_mid = torch.stack(x_mid, dim=0)
+        return self.x_mid
+
+    def compute_mlp_write(self) -> torch.Tensor: 
+        """
+        Takes the MLP store dictionary and organize it into a tensor object. 
+        """
+        mlp_contributions = []
+        for _, c in sorted(self.mlp_cache.items()): 
+            mlp_contributions.append(torch.tensor(c)) 
+        
+        self.mlp_write = torch.stack(mlp_contributions, dim=0)
+        return self.mlp_write 
     
     def compute_attention_write(self, value_vectors: torch.Tensor) -> torch.Tensor: 
         """
@@ -169,11 +225,10 @@ Now, we compute the attention-weighted value vectors. Practically, this may be m
         - attention is saved as (L, H, N, N) matrix 
         - value vectors are (L, H, N, d) matrix
         """
-
         attention_writes = []
         for i, attn in enumerate(self.attention): 
             w = torch.einsum("hmn,hnd->hmd", attn, value_vector[i])
-            attention_writes.append(w)
+            attention_writes.append(w.detach()) 
         
         return torch.stack(attention_writes, dim=0)
     
@@ -188,14 +243,23 @@ Now, we compute the attention-weighted value vectors. Practically, this may be m
 
         # Compute attention write 
         value_vectors = self.compute_OV_circuit()
-        attention_writes = self.compute_attention_write(value_vectors=value_vectors)
+        attention_write = self.compute_attention_write(value_vectors=value_vectors)
 
-        # Compute proximity of attention write to X^mid 
+        # Compute proximity of attention write to x^{mid} 
+        x_mid = self.compute_x_mid()
+        x_mid = x_mid.unsqueeze(dim=1)
+        attention_prox = compute_proximity(attention_write, x_mid) # Note that attention write is a tensor of shape (L, H, N, d), while x_mid is (L, N, d), we need to unsqueeze at dim=0 which allows us to broadcastable operations 
 
-        # Compute proximity of MLP write to x^out 
-        
+        attention_prox = attention_prox.mean(dim=1) # mean across head dimension, attention prox is now (L, N)
+       
+        # Compute proximity of MLP write to x^{out} 
+        mlp_write = self.compute_mlp_write()
         mlp_prox = compute_proximity(mlp_write, self.hidden_states)
-        mlp_prox.mean(dim=1) # mean across seq dimension
+        mlp_prox.mean(dim=1) # mean across seq dimension, now (L, )
+
+        phi = (mlp_prox[:, None] * attention_prox).sum(dim=0) # (N,)
+
+        return phi 
 
 
 
@@ -213,13 +277,13 @@ $$
 \end{equation}
 $$
 
-A $0$-4th order approximation is simply a horizontal line at $x_0$. The first order approximation is as follows: 
+A $0$-th order approximation is simply a horizontal line at $x_0$; whereas, the first order approximation is as follows: 
 $$
 \begin{equation}
     \mathcal{F}(x) \approx f(x_{0}) + \underbrace{f'(x_0)}_{\substack{\mathrm{Jacobian} \\ \mathrm{gradients}}}(x - x_{0})
 \end{equation}
 $$
-and its' second order-approximation is: 
+And, the second order-approximation is: 
 $$
 \begin{equation}
 \mathcal{F}(x) \approx f'(x_{0})(x-x_{0}) + \frac{1}{2}\underbrace{f''(x_0)}_{\substack{\mathrm{Hessian} \\ \mathrm{gradients}}}(x - x_0)^2
