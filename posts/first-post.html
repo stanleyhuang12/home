@@ -260,17 +260,17 @@
 
     <header class="post-header">
       <h1>A primer on feature attribution for autoregressive language models</h1>
-      <p class="meta">August 8, 2026</p>
+      <p class="meta">August 24, 2026</p>
     </header>
 
     <article>
 <p>$\textbf{Introduction.}$
-In this blog article, I aim to synthesize, and reconstitute all my learnings of feature attribution in the summer of ’26 into my own mental framework. As part of this synthesis process, I chose to not use LLMs to plan or write this article. I wanted to practice choosing, framing, and establishing context that I thought was important. </p>
-<ul>
-<li>An overview of the differences between explainable AI and the modernized version of attributional interpretability. </li>
-<li>Aim to describe the broad of feature attribution methods for autoregressive language models, attribution contract.</li>
-<li>Aim to show an example of a few methods and describe how it works intuitively</li>
-</ul>
+In this blog article, I aim to synthesize, and reconstitute all my studies on feature attribution in the summer of ’26 into my own mental framework. As part of this synthesis, I chose not use LLMs to conduct literature review, draft, conceptualize, or synthesize any of these ideas. Whenever LLMs were used, they played a minimal role in revision. I wanted to practice choosing, framing, and establishing context that I thought was important. </p>
+<p>This primer provides an overview of feature attribution: 
+- An overview of the goals of feature attribution 
+- A discussion of the modernized version of feature attribution with respects to attributional interpretability
+- Aim to describe the broad of feature attribution methods for autoregressive language models, attribution contract.
+- Aim to show an example of a few methods and describe how it works intuitively</p>
 <h2 id="what-is-feature-attribution">What is feature attribution?<a class="headerlink" href="#what-is-feature-attribution" title="Permanent link">¶</a></h2>
 <p>Feature attribution aims to identify inputs that are responsible for a model&rsquo;s response. Feature attribution belongs to a subfield of mechanistic interpretability known as attributional interpretability. Attributional interpretability is broadly split into three families, where outputs are traced back to features (i.e., feature attribution), internal components (i.e., internal attribution), or second-order effects of training data (i.e., data attribution). A feature attribution method assigns importance scores to input features; for an autoregressive language model, this would mean assigning importance scores to context tokens. </p>
 <p>Attribution methods should specify an attribution target, $O$, as the specific output feature held as the objective to interpret, the source context, $C$, over which relevance scores are derived for, and an algorithmic schema $f(x)$ that outlines how to derive feature influence from an output feature. An attribution method produces an attribution map $\phi$ as a bounded probability distribution that spans the source context, denoting individual feature influence on the output. Taken together, attribution aims to trace, explain, and ascribe model behavior back to components. </p>
@@ -345,73 +345,231 @@ $$</p>
 <ol>
 <li>Extract attention patterns via the HuggingFace </li>
 <li>Compute the value-weighted output vector, $W_{OV}$</li>
-<li>Scale value-weighted output vector with attention weights to get attention write </li>
-<li>Take proximity of attention write to the residual stream</li>
-<li>Take proximity of MLP write to the residual stream</li>
-<li>Normalize each contribution from attention and MLP component with respective outputs </li>
-<li>Aggregate token interactions layerwise, while weighting weighting each layer </li>
+<li>Scale and take weighted combinations of value-weighted output vector with attention weights to get attention write </li>
+<li>Score attention write&rsquo;s proximity to the residual stream </li>
+<li>Score MLP write&rsquo;s proximity to the residual stream</li>
+<li>Normalize each contribution from attention and MLP component by the inflow of the residual bypass connections</li>
+<li>Aggregate token interactions layerwise (via averaging or weighting based on proportion of MLP contribution to residual bypass connections)</li>
 </ol>
-<div class="codehilite"><pre><span></span><code><span class="kn">from</span><span class="w"> </span><span class="nn">dataclasses</span><span class="w"> </span><span class="kn">import</span> <span class="n">dataclass</span> 
-<span class="kn">from</span><span class="w"> </span><span class="nn">transformers</span><span class="w"> </span><span class="kn">import</span> <span class="n">AutoModelForCausalLM</span><span class="p">,</span> <span class="n">AutoTokenizer</span>
+<div class="codehilite"><pre><span></span><code><span class="kn">import</span><span class="w"> </span><span class="nn">contextlib</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">dataclasses</span><span class="w"> </span><span class="kn">import</span> <span class="n">dataclass</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">Optional</span>
 
-<span class="c1"># Assuming x and y are is (1, d_model) </span>
+<span class="kn">import</span><span class="w"> </span><span class="nn">torch</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">transformers</span><span class="w"> </span><span class="kn">import</span> <span class="n">AutoModelForCausalLM</span><span class="p">,</span> <span class="n">AutoTokenizer</span>
+
+
 <span class="k">def</span><span class="w"> </span><span class="nf">compute_proximity</span><span class="p">(</span><span class="n">x</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">y</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">:</span>
-<span class="w">    </span><span class="sd">&quot;&quot;&quot;Computes L1 proximity.&quot;&quot;&quot;</span>
-    <span class="n">y_dist</span> <span class="o">=</span> <span class="n">y</span><span class="o">.</span><span class="n">sum</span><span class="p">(</span><span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span>
-    <span class="n">diff_dist</span> <span class="o">=</span> <span class="p">(</span><span class="n">y</span> <span class="o">-</span> <span class="n">x</span><span class="p">)</span><span class="o">.</span><span class="n">sum</span><span class="p">(</span><span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span>
-    <span class="n">prox</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">clip</span><span class="p">(</span><span class="mi">0</span><span class="p">,</span> <span class="n">diff_dist</span> <span class="o">-</span> <span class="n">x_dist</span><span class="p">)</span> 
-    <span class="k">return</span> <span class="n">prox</span> 
+<span class="w">    </span><span class="sd">&quot;&quot;&quot;L1 proximity of a contribution `x` to a residual-stream vector `y`.</span>
+
+<span class="sd">    Reduces the last (model) dimension: (..., d_model) -&gt; (...).</span>
+
+<span class="sd">    The `.abs()` is load-bearing. Plain `.sum()` is linear, so</span>
+<span class="sd">    `sum(y - x) - sum(y)` telescopes to `-sum(x)` and `y` drops out of the</span>
+<span class="sd">    result entirely — you get a signed total of x, not a proximity.</span>
+<span class="sd">    &quot;&quot;&quot;</span>
+    <span class="n">y_dist</span> <span class="o">=</span> <span class="n">y</span><span class="o">.</span><span class="n">abs</span><span class="p">()</span><span class="o">.</span><span class="n">sum</span><span class="p">(</span><span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span>
+    <span class="n">diff_dist</span> <span class="o">=</span> <span class="p">(</span><span class="n">y</span> <span class="o">-</span> <span class="n">x</span><span class="p">)</span><span class="o">.</span><span class="n">abs</span><span class="p">()</span><span class="o">.</span><span class="n">sum</span><span class="p">(</span><span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span>
+    <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">clamp</span><span class="p">(</span><span class="n">diff_dist</span> <span class="o">-</span> <span class="n">y_dist</span><span class="p">,</span> <span class="nb">min</span><span class="o">=</span><span class="mi">0</span><span class="p">)</span>
+
 
 <span class="nd">@dataclass</span>
-<span class="k">class</span><span class="w"> </span><span class="nc">FlashTrace</span><span class="p">:</span> 
-    <span class="n">inputs</span><span class="p">:</span> <span class="nb">str</span> <span class="c1"># input texts </span>
-    <span class="n">outputs</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">str</span><span class="p">]</span> 
-    <span class="n">model_name</span><span class="p">:</span> <span class="nb">str</span> <span class="c1"># HuggingFace model </span>
+<span class="k">class</span><span class="w"> </span><span class="nc">FlashTrace</span><span class="p">:</span>
+    <span class="n">inputs</span><span class="p">:</span> <span class="nb">str</span>                     <span class="c1"># input text</span>
+    <span class="n">model_name</span><span class="p">:</span> <span class="nb">str</span>                 <span class="c1"># HuggingFace model, Llama-style module naming</span>
+    <span class="n">outputs</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">str</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span>   <span class="c1"># reserved for forcing a target continuation</span>
+    <span class="n">max_new_tokens</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">20</span>
 
-    <span class="k">def</span><span class="w"> </span><span class="nf">_load_model</span><span class="p">(</span><span class="bp">self</span><span class="p">):</span> 
+    <span class="nd">@contextlib</span><span class="o">.</span><span class="n">contextmanager</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">_cache_component_contributions</span><span class="p">(</span><span class="bp">self</span><span class="p">):</span>
+<span class="w">        </span><span class="sd">&quot;&quot;&quot;Hook each layer to capture x^mid and the MLP write.</span>
+
+<span class="sd">        `output_hidden_states` only exposes the residual stream at layer</span>
+<span class="sd">        *boundaries* — x^l and x^out,l — so x^mid is not in it at any index.</span>
+<span class="sd">        But x^mid is exactly what `post_attention_layernorm` receives, so we</span>
+<span class="sd">        take it off that module&#39;s input.</span>
+<span class="sd">        &quot;&quot;&quot;</span>
+        <span class="n">x_mid</span><span class="p">,</span> <span class="n">mlp_write</span><span class="p">,</span> <span class="n">handles</span> <span class="o">=</span> <span class="p">{},</span> <span class="p">{},</span> <span class="p">[]</span>
+
+        <span class="k">def</span><span class="w"> </span><span class="nf">x_mid_hook</span><span class="p">(</span><span class="n">idx</span><span class="p">):</span>
+            <span class="k">def</span><span class="w"> </span><span class="nf">fn</span><span class="p">(</span><span class="n">module</span><span class="p">,</span> <span class="n">args</span><span class="p">,</span> <span class="n">output</span><span class="p">):</span>
+                <span class="n">x_mid</span><span class="p">[</span><span class="n">idx</span><span class="p">]</span> <span class="o">=</span> <span class="n">args</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span><span class="o">.</span><span class="n">clone</span><span class="p">()</span>  <span class="c1"># `args` is the tuple of forward args</span>
+            <span class="k">return</span> <span class="n">fn</span>
+
+        <span class="k">def</span><span class="w"> </span><span class="nf">mlp_hook</span><span class="p">(</span><span class="n">idx</span><span class="p">):</span>
+            <span class="k">def</span><span class="w"> </span><span class="nf">fn</span><span class="p">(</span><span class="n">module</span><span class="p">,</span> <span class="n">args</span><span class="p">,</span> <span class="n">output</span><span class="p">):</span>
+                <span class="n">mlp_write</span><span class="p">[</span><span class="n">idx</span><span class="p">]</span> <span class="o">=</span> <span class="n">output</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span><span class="o">.</span><span class="n">clone</span><span class="p">()</span>
+            <span class="k">return</span> <span class="n">fn</span>
+
+        <span class="k">try</span><span class="p">:</span>
+            <span class="k">for</span> <span class="n">idx</span><span class="p">,</span> <span class="n">layer</span> <span class="ow">in</span> <span class="nb">enumerate</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">model</span><span class="o">.</span><span class="n">model</span><span class="o">.</span><span class="n">layers</span><span class="p">):</span>
+                <span class="n">handles</span><span class="o">.</span><span class="n">append</span><span class="p">(</span>
+                    <span class="n">layer</span><span class="o">.</span><span class="n">post_attention_layernorm</span><span class="o">.</span><span class="n">register_forward_hook</span><span class="p">(</span><span class="n">x_mid_hook</span><span class="p">(</span><span class="n">idx</span><span class="p">))</span>
+                <span class="p">)</span>
+                <span class="n">handles</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">layer</span><span class="o">.</span><span class="n">mlp</span><span class="o">.</span><span class="n">register_forward_hook</span><span class="p">(</span><span class="n">mlp_hook</span><span class="p">(</span><span class="n">idx</span><span class="p">)))</span>
+            <span class="k">yield</span> <span class="n">x_mid</span><span class="p">,</span> <span class="n">mlp_write</span>
+        <span class="k">finally</span><span class="p">:</span>
+            <span class="k">for</span> <span class="n">handle</span> <span class="ow">in</span> <span class="n">handles</span><span class="p">:</span>
+                <span class="n">handle</span><span class="o">.</span><span class="n">remove</span><span class="p">()</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">_load_model</span><span class="p">(</span><span class="bp">self</span><span class="p">):</span>
 <span class="w">        </span><span class="sd">&quot;&quot;&quot;Load HuggingFace model.&quot;&quot;&quot;</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">model</span> <span class="o">=</span> <span class="n">AutoModelForCausalLM</span><span class="o">.</span><span class="n">from_pretrained</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">model_name</span><span class="p">)</span> 
+        <span class="bp">self</span><span class="o">.</span><span class="n">model</span> <span class="o">=</span> <span class="n">AutoModelForCausalLM</span><span class="o">.</span><span class="n">from_pretrained</span><span class="p">(</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">model_name</span><span class="p">,</span>
+            <span class="n">attn_implementation</span><span class="o">=</span><span class="s2">&quot;eager&quot;</span><span class="p">,</span>  <span class="c1"># SDPA/FlashAttention return attentions=None</span>
+        <span class="p">)</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">model</span><span class="o">.</span><span class="n">eval</span><span class="p">()</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">tokenizer</span> <span class="o">=</span> <span class="n">AutoTokenizer</span><span class="o">.</span><span class="n">from_pretrained</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">model_name</span><span class="p">)</span>
 
-    <span class="k">def</span><span class="w"> </span><span class="nf">_tokenize_inputs</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">:</span> 
+    <span class="k">def</span><span class="w"> </span><span class="nf">_tokenize_inputs</span><span class="p">(</span><span class="bp">self</span><span class="p">):</span>
 <span class="w">        </span><span class="sd">&quot;&quot;&quot;Tokenize input features.&quot;&quot;&quot;</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">input_tokens</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">tokenizer</span><span class="o">.</span><span class="n">encode</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">inputs</span><span class="p">,</span> <span class="n">return_tensors</span><span class="o">=</span><span class="s2">&quot;pt&quot;</span><span class="p">)</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">input_ids</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">tokenizer</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">inputs</span><span class="p">,</span> <span class="n">return_tensors</span><span class="o">=</span><span class="s2">&quot;pt&quot;</span><span class="p">)</span><span class="o">.</span><span class="n">input_ids</span>  <span class="c1"># (1, N)</span>
 
-    <span class="k">def</span><span class="w"> </span><span class="nf">_capture_input_embeddings</span><span class="p">(</span><span class="bp">self</span><span class="p">):</span> 
-<span class="w">        </span><span class="sd">&quot;&quot;&quot;</span>
-<span class="sd">        Capture input embeddings of the model.</span>
-<span class="sd">        &quot;&quot;&quot;</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">init_embeddings</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">model</span><span class="o">.</span><span class="n">get_input_embeddings</span><span class="p">()(</span><span class="bp">self</span><span class="o">.</span><span class="n">input_tokens</span><span class="p">)</span> <span class="c1"># Note that `.get_input_embeddings` returns W_embed and nn.Parameter which takes input tokens and maps to their respective input embeddings</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">_capture_input_embeddings</span><span class="p">(</span><span class="bp">self</span><span class="p">):</span>
+<span class="w">        </span><span class="sd">&quot;&quot;&quot;Name the input embeddings — `hidden_states[0]` is already exactly the</span>
+<span class="sd">        output of W_embed, so there is nothing extra to run.&quot;&quot;&quot;</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">input_embeddings</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">hidden_states</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span>
 
-    <span class="k">def</span><span class="w"> </span><span class="nf">generate</span><span class="p">(</span><span class="bp">self</span><span class="p">):</span> 
-<span class="w">        </span><span class="sd">&quot;&quot;&quot;</span>
-<span class="sd">        Generate responses and cache attention and internal activations </span>
+    <span class="nd">@torch</span><span class="o">.</span><span class="n">no_grad</span><span class="p">()</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">generate</span><span class="p">(</span><span class="bp">self</span><span class="p">):</span>
+<span class="w">        </span><span class="sd">&quot;&quot;&quot;Generate a continuation, then re-run one forward pass over the whole</span>
+<span class="sd">        sequence to collect the activations we attribute over.</span>
+
+<span class="sd">        Two passes, not one, and that is the point. Under `generate`,</span>
+<span class="sd">        `attentions` comes back as a tuple over *generation steps*, each holding</span>
+<span class="sd">        a tuple over layers, and the query axis is N on step 0 but 1 on every</span>
+<span class="sd">        step after — so nothing in it is (L, H, N, N). A single forward pass</span>
+<span class="sd">        over prompt+continuation gives one square attention tensor per layer.</span>
 <span class="sd">        &quot;&quot;&quot;</span>
-        <span class="n">out</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">model</span><span class="o">.</span><span class="n">generate</span><span class="p">(</span>
-                <span class="o">**</span><span class="bp">self</span><span class="o">.</span><span class="n">input_tokens</span> 
-                <span class="n">max_new_tokens</span><span class="o">=</span><span class="mi">20</span><span class="p">,</span> <span class="c1"># new tokens to generate </span>
-                <span class="n">use_cache</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span> <span class="c1"># caches key value matrices to speed up decoding </span>
-                <span class="n">cache_implementation</span><span class="o">=</span><span class="s2">&quot;quantized&quot;</span><span class="p">,</span>
-                <span class="n">output_attention</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span> <span class="c1"># cache (L, H, N, N) matrix </span>
-                <span class="n">output_hidden_states</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span> <span class="c1"># cache (L, N, d),</span>
+        <span class="n">full_ids</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">model</span><span class="o">.</span><span class="n">generate</span><span class="p">(</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">input_ids</span><span class="p">,</span>
+            <span class="n">max_new_tokens</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">max_new_tokens</span><span class="p">,</span>
+            <span class="n">use_cache</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>        <span class="c1"># only speeds up decoding; we re-run the forward pass anyway</span>
+            <span class="n">do_sample</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
         <span class="p">)</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">attention</span> <span class="o">=</span> <span class="n">out</span><span class="o">.</span><span class="n">attention</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">hidden_states</span> <span class="o">=</span> <span class="n">out</span><span class="o">.</span><span class="n">hidden_states</span> 
+        <span class="bp">self</span><span class="o">.</span><span class="n">tokens</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">tokenizer</span><span class="o">.</span><span class="n">convert_ids_to_tokens</span><span class="p">(</span><span class="n">full_ids</span><span class="p">[</span><span class="mi">0</span><span class="p">])</span>
+
+        <span class="k">with</span> <span class="bp">self</span><span class="o">.</span><span class="n">_cache_component_contributions</span><span class="p">()</span> <span class="k">as</span> <span class="p">(</span><span class="n">x_mid_cache</span><span class="p">,</span> <span class="n">mlp_cache</span><span class="p">):</span>
+            <span class="n">out</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">model</span><span class="p">(</span>
+                <span class="n">full_ids</span><span class="p">,</span>
+                <span class="n">output_attentions</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>     <span class="c1"># note the plural</span>
+                <span class="n">output_hidden_states</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
+            <span class="p">)</span>
+
+        <span class="bp">self</span><span class="o">.</span><span class="n">x_mid_cache</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">mlp_cache</span> <span class="o">=</span> <span class="n">x_mid_cache</span><span class="p">,</span> <span class="n">mlp_cache</span>
+        <span class="c1"># One sequence in this demo, so drop the batch axis and shapes read as</span>
+        <span class="c1"># the comments below say they do.</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">attention</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">stack</span><span class="p">(</span><span class="n">out</span><span class="o">.</span><span class="n">attentions</span><span class="p">)</span><span class="o">.</span><span class="n">squeeze</span><span class="p">(</span><span class="mi">1</span><span class="p">)</span>         <span class="c1"># (L, H, N, N)</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">hidden_states</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">stack</span><span class="p">(</span><span class="n">out</span><span class="o">.</span><span class="n">hidden_states</span><span class="p">)</span><span class="o">.</span><span class="n">squeeze</span><span class="p">(</span><span class="mi">1</span><span class="p">)</span>  <span class="c1"># (L+1, N, d)</span>
+        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">attention</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">hidden_states</span>
 </code></pre></div>
 
-<p>Now, we compute the attention-weighted value vectors. Practically, this may be more challenging since materializing the full $(L, H, N, N)$ matrix can be extremely memory-intensive. It might be worth batching the computation of the OV circuit by looping through the model parameters and computing the $XW_{V}W_{O}$.<label for="sn-2" class="sidenote-ref">2</label><input type="checkbox" id="sn-2" class="sidenote-toggle"><span class="sidenote"><span class="sidenote-num">2</span>Additionally, production-ready models may have a greater number of query matrices than key or value matrices ($N_Q \geq N_{KV}$) as in the case of <a href="https://arxiv.org/pdf/2305.13245">Grouped Query Attention (GQA)</a> or <a href="https://arxiv.org/pdf/2502.07864">Multi-Head Latent Attention (MLA)</a>. As such, one would have to expand the number of key-value heads via <code>.repeat_interleave()</code>.</span></p>
-<div class="codehilite"><pre><span></span><code>    <span class="k">def</span><span class="w"> </span><span class="nf">compute_OV_circuit</span><span class="p">(</span><span class="bp">self</span><span class="p">):</span>
-<span class="w">        </span><span class="sd">&quot;&quot;&quot;</span>
-<span class="sd">        We can compute OV circuit as follows: </span>
-<span class="sd">            W_ov = X @ W_V @ W_O</span>
-<span class="sd">        - The dimensions of X are (L, N, d_model); </span>
-<span class="sd">        - the dimensions of W_V are (d_model, d_head); </span>
-<span class="sd">        - the dimensions of W_O are (d_head, d_model); </span>
+<p>Now, we compute the attention-weighted value vectors. Practically, this may be more challenging since materializing the full $(L, H, N, N)$ matrix can be extremely memory-intensive but unavoidable. It might be worth batching the computation of the OV circuit by iterating through the model parameters to computing the $XW_{V}W_{O}$ and deleting the unused weights to prevent excessive peak memory.<label for="sn-2" class="sidenote-ref">2</label><input type="checkbox" id="sn-2" class="sidenote-toggle"><span class="sidenote"><span class="sidenote-num">2</span>Additionally, production-ready models may have a greater number of query matrices than key or value matrices ($N_Q \geq N_{KV}$) as in the case of <a href="https://arxiv.org/pdf/2305.13245">Grouped Query Attention (GQA)</a> or <a href="https://arxiv.org/pdf/2502.07864">Multi-Head Latent Attention (MLA)</a>. As such, one would have to expand the number of key-value heads via <code>.repeat_interleave</code> function.</span></p>
+<div class="codehilite"><pre><span></span><code>    <span class="nd">@torch</span><span class="o">.</span><span class="n">no_grad</span><span class="p">()</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">compute_OV_circuit</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">&quot;&quot;&quot;T(x) = LN(x) W_V W_O, per head, per layer -&gt; (L, H, N, d_model).</span>
+
+<span class="sd">        W_OV is never materialized. It is (d_model, d_model) *per head*, which</span>
+<span class="sd">        for a 4096-wide model is ~2 GB in a single layer. Projecting x down to</span>
+<span class="sd">        d_head and back up gives the same answer at (H, N, d_model).</span>
 <span class="sd">        &quot;&quot;&quot;</span>
-        <span class="k">for</span> <span class="n">i</span><span class="p">,</span> <span class="n">layer</span> <span class="ow">in</span> <span class="nb">enumerate</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">model</span><span class="o">.</span><span class="n">model</span><span class="o">.</span><span class="n">layers</span><span class="p">):</span> 
-            <span class="n">W_V</span> <span class="o">=</span> <span class="n">layer</span><span class="o">.</span><span class="n">self_attn</span><span class="o">.</span><span class="n">v_proj</span><span class="o">.</span><span class="n">weight</span><span class="o">.</span><span class="n">T</span> 
-            <span class="n">W_O</span> <span class="o">=</span> <span class="n">layer</span><span class="o">.</span><span class="n">self_attn</span><span class="o">.</span><span class="n">o_proj</span><span class="o">.</span><span class="n">weight</span><span class="o">.</span><span class="n">T</span><span class="o">.</span><span class="n">reshape</span><span class="p">()</span>
+        <span class="n">cfg</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">model</span><span class="o">.</span><span class="n">config</span>
+        <span class="n">num_heads</span> <span class="o">=</span> <span class="n">cfg</span><span class="o">.</span><span class="n">num_attention_heads</span>
+        <span class="n">d_model</span> <span class="o">=</span> <span class="n">cfg</span><span class="o">.</span><span class="n">hidden_size</span>
+        <span class="n">d_head</span> <span class="o">=</span> <span class="n">d_model</span> <span class="o">//</span> <span class="n">num_heads</span>
+        <span class="n">n_kv</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">cfg</span><span class="p">,</span> <span class="s2">&quot;num_key_value_heads&quot;</span><span class="p">,</span> <span class="n">num_heads</span><span class="p">)</span>
+
+        <span class="n">contribs</span> <span class="o">=</span> <span class="p">[]</span>
+        <span class="k">for</span> <span class="n">i</span><span class="p">,</span> <span class="n">layer</span> <span class="ow">in</span> <span class="nb">enumerate</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">model</span><span class="o">.</span><span class="n">model</span><span class="o">.</span><span class="n">layers</span><span class="p">):</span>
+            <span class="c1"># .weight is (out, in); .T makes it (in, out) so the head block</span>
+            <span class="c1"># splits out of the trailing axis.</span>
+            <span class="n">W_V</span> <span class="o">=</span> <span class="n">layer</span><span class="o">.</span><span class="n">self_attn</span><span class="o">.</span><span class="n">v_proj</span><span class="o">.</span><span class="n">weight</span><span class="o">.</span><span class="n">T</span><span class="o">.</span><span class="n">reshape</span><span class="p">(</span><span class="n">d_model</span><span class="p">,</span> <span class="n">n_kv</span><span class="p">,</span> <span class="n">d_head</span><span class="p">)</span>
+            <span class="n">W_V</span> <span class="o">=</span> <span class="n">W_V</span><span class="o">.</span><span class="n">repeat_interleave</span><span class="p">(</span><span class="n">num_heads</span> <span class="o">//</span> <span class="n">n_kv</span><span class="p">,</span> <span class="n">dim</span><span class="o">=</span><span class="mi">1</span><span class="p">)</span>  <span class="c1"># GQA shares KV heads</span>
+            <span class="c1"># o_proj&#39;s *input* is laid out (num_heads, d_head). Splitting it the</span>
+            <span class="c1"># other way round silently mixes rows from different heads.</span>
+            <span class="n">W_O</span> <span class="o">=</span> <span class="n">layer</span><span class="o">.</span><span class="n">self_attn</span><span class="o">.</span><span class="n">o_proj</span><span class="o">.</span><span class="n">weight</span><span class="o">.</span><span class="n">T</span><span class="o">.</span><span class="n">reshape</span><span class="p">(</span><span class="n">num_heads</span><span class="p">,</span> <span class="n">d_head</span><span class="p">,</span> <span class="n">d_model</span><span class="p">)</span>
+
+            <span class="c1"># hidden_states[i] is the input to layer i (index 0 is the embeddings),</span>
+            <span class="c1"># and W_OV acts on the *normalized* stream — skip the norm and every</span>
+            <span class="c1"># vector length, and so every proximity, is wrong.</span>
+            <span class="n">x</span> <span class="o">=</span> <span class="n">layer</span><span class="o">.</span><span class="n">input_layernorm</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">hidden_states</span><span class="p">[</span><span class="n">i</span><span class="p">])</span>        <span class="c1"># (N, d_model)</span>
+
+            <span class="n">v</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">einsum</span><span class="p">(</span><span class="s2">&quot;nd,dhk-&gt;nhk&quot;</span><span class="p">,</span> <span class="n">x</span><span class="p">,</span> <span class="n">W_V</span><span class="p">)</span>                 <span class="c1"># (N, H, d_head)</span>
+            <span class="n">contribs</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">einsum</span><span class="p">(</span><span class="s2">&quot;nhk,hkd-&gt;hnd&quot;</span><span class="p">,</span> <span class="n">v</span><span class="p">,</span> <span class="n">W_O</span><span class="p">))</span>   <span class="c1"># (H, N, d_model)</span>
+            <span class="k">del</span> <span class="n">W_V</span><span class="p">,</span> <span class="n">W_O</span><span class="p">,</span> <span class="n">v</span><span class="p">,</span> <span class="n">x</span>
+
+        <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">stack</span><span class="p">(</span><span class="n">contribs</span><span class="p">,</span> <span class="n">dim</span><span class="o">=</span><span class="mi">0</span><span class="p">)</span>                         <span class="c1"># (L, H, N, d_model)</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">compute_x_mid</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">&quot;&quot;&quot;Stack the hooked x^mid into (L, N, d_model).&quot;&quot;&quot;</span>
+        <span class="c1"># The cache is keyed by int, so this sorts numerically. String keys would</span>
+        <span class="c1"># put layer 10 before layer 2 and quietly scramble the depth ordering.</span>
+        <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">stack</span><span class="p">([</span><span class="n">v</span><span class="o">.</span><span class="n">squeeze</span><span class="p">(</span><span class="mi">0</span><span class="p">)</span> <span class="k">for</span> <span class="n">_</span><span class="p">,</span> <span class="n">v</span> <span class="ow">in</span> <span class="nb">sorted</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">x_mid_cache</span><span class="o">.</span><span class="n">items</span><span class="p">())])</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">compute_mlp_write</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">&quot;&quot;&quot;Stack the hooked MLP writes into (L, N, d_model).&quot;&quot;&quot;</span>
+        <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">stack</span><span class="p">([</span><span class="n">v</span><span class="o">.</span><span class="n">squeeze</span><span class="p">(</span><span class="mi">0</span><span class="p">)</span> <span class="k">for</span> <span class="n">_</span><span class="p">,</span> <span class="n">v</span> <span class="ow">in</span> <span class="nb">sorted</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">mlp_cache</span><span class="o">.</span><span class="n">items</span><span class="p">())])</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">compute_attention_write</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">value_vectors</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">layer_idx</span><span class="p">:</span> <span class="nb">int</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">&quot;&quot;&quot;r_ij = alpha_ij T(x_j) for one layer -&gt; (H, N, N, d_model).</span>
+
+<span class="sd">        This deliberately does *not* sum over j. The obvious &quot;hmn,hnd-&gt;hmd&quot;</span>
+<span class="sd">        contracts the source axis and leaves one vector per destination — the</span>
+<span class="sd">        aggregate write, with nothing left to attribute. Doing one layer at a</span>
+<span class="sd">        time keeps peak memory at H*N^2*d rather than L times that.</span>
+<span class="sd">        &quot;&quot;&quot;</span>
+        <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">einsum</span><span class="p">(</span><span class="s2">&quot;hmn,hnd-&gt;hmnd&quot;</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">attention</span><span class="p">[</span><span class="n">layer_idx</span><span class="p">],</span> <span class="n">value_vectors</span><span class="p">[</span><span class="n">layer_idx</span><span class="p">])</span>
+
+    <span class="nd">@torch</span><span class="o">.</span><span class="n">no_grad</span><span class="p">()</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">attribute</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">:</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_load_model</span><span class="p">()</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_tokenize_inputs</span><span class="p">()</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">generate</span><span class="p">()</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_capture_input_embeddings</span><span class="p">()</span>
+
+        <span class="n">value_vectors</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">compute_OV_circuit</span><span class="p">()</span>   <span class="c1"># (L, H, N, d)</span>
+        <span class="n">x_mid</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">compute_x_mid</span><span class="p">()</span>                <span class="c1"># (L, N, d)</span>
+        <span class="n">mlp_write</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">compute_mlp_write</span><span class="p">()</span>        <span class="c1"># (L, N, d)</span>
+
+        <span class="n">per_layer</span> <span class="o">=</span> <span class="p">[]</span>
+        <span class="k">for</span> <span class="n">l</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="nb">len</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">model</span><span class="o">.</span><span class="n">model</span><span class="o">.</span><span class="n">layers</span><span class="p">)):</span>
+            <span class="n">r</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">compute_attention_write</span><span class="p">(</span><span class="n">value_vectors</span><span class="p">,</span> <span class="n">l</span><span class="p">)</span>          <span class="c1"># (H, N, N, d)</span>
+            <span class="c1"># x^mid is the target for every (head, source) pair, so broadcast it</span>
+            <span class="c1"># over both: (N, d) -&gt; (1, N, 1, d).</span>
+            <span class="n">prox</span> <span class="o">=</span> <span class="n">compute_proximity</span><span class="p">(</span><span class="n">r</span><span class="p">,</span> <span class="n">x_mid</span><span class="p">[</span><span class="n">l</span><span class="p">][</span><span class="kc">None</span><span class="p">,</span> <span class="p">:,</span> <span class="kc">None</span><span class="p">,</span> <span class="p">:])</span>     <span class="c1"># (H, N, N)</span>
+            <span class="n">prox</span> <span class="o">=</span> <span class="n">prox</span><span class="o">.</span><span class="n">mean</span><span class="p">(</span><span class="n">dim</span><span class="o">=</span><span class="mi">0</span><span class="p">)</span>                                     <span class="c1"># (N, N)</span>
+
+            <span class="c1"># The skip connection is the other source writing into x^mid, so each</span>
+            <span class="c1"># destination&#39;s attention contributions are scored as a share against</span>
+            <span class="c1"># it rather than being forced to sum to 1 among themselves.</span>
+            <span class="n">resid</span> <span class="o">=</span> <span class="n">compute_proximity</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">hidden_states</span><span class="p">[</span><span class="n">l</span><span class="p">],</span> <span class="n">x_mid</span><span class="p">[</span><span class="n">l</span><span class="p">])</span>  <span class="c1"># (N,)</span>
+            <span class="n">per_layer</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">prox</span> <span class="o">/</span> <span class="p">(</span><span class="n">prox</span><span class="o">.</span><span class="n">sum</span><span class="p">(</span><span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span> <span class="o">+</span> <span class="n">resid</span> <span class="o">+</span> <span class="mf">1e-9</span><span class="p">)[:,</span> <span class="kc">None</span><span class="p">])</span>
+
+        <span class="n">C</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">stack</span><span class="p">(</span><span class="n">per_layer</span><span class="p">)</span>                                      <span class="c1"># (L, N, N)</span>
+
+        <span class="c1"># Same competition one step later at x^out, where the skip connection</span>
+        <span class="c1"># carries x^mid. The MLP&#39;s share becomes the convex weight on the layer.</span>
+        <span class="n">x_out</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">hidden_states</span><span class="p">[</span><span class="mi">1</span><span class="p">:]</span>                                  <span class="c1"># (L, N, d)</span>
+        <span class="n">mlp_prox</span> <span class="o">=</span> <span class="n">compute_proximity</span><span class="p">(</span><span class="n">mlp_write</span><span class="p">,</span> <span class="n">x_out</span><span class="p">)</span>                  <span class="c1"># (L, N)</span>
+        <span class="n">resid_out</span> <span class="o">=</span> <span class="n">compute_proximity</span><span class="p">(</span><span class="n">x_mid</span><span class="p">,</span> <span class="n">x_out</span><span class="p">)</span>                     <span class="c1"># (L, N)</span>
+        <span class="n">w</span> <span class="o">=</span> <span class="n">mlp_prox</span> <span class="o">/</span> <span class="p">(</span><span class="n">mlp_prox</span> <span class="o">+</span> <span class="n">resid_out</span> <span class="o">+</span> <span class="mf">1e-9</span><span class="p">)</span>                    <span class="c1"># (L, N)</span>
+
+        <span class="bp">self</span><span class="o">.</span><span class="n">phi</span> <span class="o">=</span> <span class="p">(</span><span class="n">w</span><span class="p">[</span><span class="o">...</span><span class="p">,</span> <span class="kc">None</span><span class="p">]</span> <span class="o">*</span> <span class="n">C</span><span class="p">)</span><span class="o">.</span><span class="n">sum</span><span class="p">(</span><span class="n">dim</span><span class="o">=</span><span class="mi">0</span><span class="p">)</span>                        <span class="c1"># (N, N)</span>
+        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">phi</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">top_sources</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">target_idx</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="n">k</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">5</span><span class="p">):</span>
+<span class="w">        </span><span class="sd">&quot;&quot;&quot;Top-k attributed context tokens for one destination position.&quot;&quot;&quot;</span>
+        <span class="n">scores</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">phi</span><span class="p">[</span><span class="n">target_idx</span><span class="p">]</span>
+        <span class="n">top</span> <span class="o">=</span> <span class="n">scores</span><span class="o">.</span><span class="n">topk</span><span class="p">(</span><span class="nb">min</span><span class="p">(</span><span class="n">k</span><span class="p">,</span> <span class="n">scores</span><span class="o">.</span><span class="n">numel</span><span class="p">()))</span>
+        <span class="k">return</span> <span class="p">[(</span><span class="bp">self</span><span class="o">.</span><span class="n">tokens</span><span class="p">[</span><span class="n">j</span><span class="p">],</span> <span class="nb">round</span><span class="p">(</span><span class="n">v</span><span class="o">.</span><span class="n">item</span><span class="p">(),</span> <span class="mi">4</span><span class="p">))</span> <span class="k">for</span> <span class="n">v</span><span class="p">,</span> <span class="n">j</span> <span class="ow">in</span> <span class="nb">zip</span><span class="p">(</span><span class="n">top</span><span class="o">.</span><span class="n">values</span><span class="p">,</span> <span class="n">top</span><span class="o">.</span><span class="n">indices</span><span class="p">)]</span>
+</code></pre></div>
+
+<p>Attention is already causal, so <code>alpha_ij</code> is zero for <code>j &gt; i</code>, which makes
+<code>r_ij</code> the zero vector and <code>Proximity(0, y) = max(||y||-||y||, 0) = 0</code>. The mask
+falls out for free — no <code>tril</code> needed. Running it:</p>
+<div class="codehilite"><pre><span></span><code><span class="n">ft</span> <span class="o">=</span> <span class="n">FlashTrace</span><span class="p">(</span><span class="n">inputs</span><span class="o">=</span><span class="s2">&quot;The Eiffel Tower is in the city of&quot;</span><span class="p">,</span> <span class="n">model_name</span><span class="o">=</span><span class="s2">&quot;HuggingFaceTB/SmolLM2-135M&quot;</span><span class="p">)</span>
+<span class="n">ft</span><span class="o">.</span><span class="n">attribute</span><span class="p">()</span>
+<span class="nb">print</span><span class="p">(</span><span class="n">ft</span><span class="o">.</span><span class="n">top_sources</span><span class="p">(</span><span class="n">target_idx</span><span class="o">=-</span><span class="mi">1</span><span class="p">))</span>
 </code></pre></div>
 
 <h3 id="gradient-based-approaches">Gradient-based approaches<a class="headerlink" href="#gradient-based-approaches" title="Permanent link">¶</a></h3>
@@ -421,13 +579,13 @@ $$
 \mathcal{F}(x) \approx \sum_{i=0}^{n} \frac{\mathcal{f}^{(\mathcal{i})}(x_{0})}{\mathcal{i}!} (x-x_{0})^i
 \end{equation}
 $$</p>
-<p>A $0$-4th order approximation is simply a horizontal line at $x_0$. The first order approximation is as follows: 
+<p>A $0$-th order approximation is simply a horizontal line at $x_0$; whereas, the first order approximation is as follows: 
 $$
 \begin{equation}
     \mathcal{F}(x) \approx f(x_{0}) + \underbrace{f'(x_0)}_{\substack{\mathrm{Jacobian} \\ \mathrm{gradients}}}(x - x_{0})
 \end{equation}
 $$
-and its&rsquo; second order-approximation is: 
+And, the second order-approximation is: 
 $$
 \begin{equation}
 \mathcal{F}(x) \approx f'(x_{0})(x-x_{0}) + \frac{1}{2}\underbrace{f''(x_0)}_{\substack{\mathrm{Hessian} \\ \mathrm{gradients}}}(x - x_0)^2
