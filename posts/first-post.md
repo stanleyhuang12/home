@@ -78,23 +78,25 @@ Let's see how this works in practice. We'll be using HuggingFace's transformer l
 
 1. Extract attention patterns via the HuggingFace 
 2. Compute the value-weighted output vector, $W_{OV}$
-3. Scale value-weighted output vector with attention weights to get attention write 
-4. Take proximity of attention write to the residual stream
-5. Take proximity of MLP write to the residual stream
-6. Normalize each contribution from attention and MLP component with respective outputs 
-7. Aggregate token interactions layerwise, while weighting weighting each layer 
-
+3. Scale and take weighted combinations of value-weighted output vector with attention weights to get attention write 
+4. Score attention write's proximity to the residual stream 
+5. Score MLP write's proximity to the residual stream
+6. Normalize each contribution from attention and MLP component by the inflow of the residual bypass connections
+7. Aggregate token interactions layerwise (via averaging or weighting based on proportion of MLP contribution to residual bypass connections)
+   
+   
 ```python
+import torch 
 from dataclasses import dataclass 
 from transformers import AutoModelForCausalLM, AutoTokenizer
 from typing import Optional
 
-# Assuming x and y are is (1, d_model) 
+# Assuming x and y are is (L, N, d_model) 
 def compute_proximity(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     """Computes L1 proximity."""
     y_dist = y.sum(dim=-1)
     diff_dist = (y - x).sum(dim=-1)
-    prox = tmax(0, diff_dist - x_dist) 
+    prox = torch.clamp(diff_dist - x_dist, min=0) 
     return prox 
 
 @dataclass
@@ -110,7 +112,8 @@ class FlashTrace:
 
     def _tokenize_inputs(self) -> torch.Tensor: 
         """Tokenize input features."""
-        self.input_tokens = self.tokenizer.encode(self.inputs, return_tensors="pt")
+        self.input_tokens = self.tokenizer.encode(self.inputs)
+        
 
     def _capture_input_embeddings(self): 
         """
@@ -118,20 +121,20 @@ class FlashTrace:
         """
         self.init_embeddings = self.model.get_input_embeddings()(self.input_tokens) # Note that `.get_input_embeddings` returns W_embed and nn.Parameter which takes input tokens and maps to their respective input embeddings
 
-    def generate(self): 
+    def generate(self, input_tokens, max_new_tokens=20, use_cache=True, cache_implementation="quantized"): 
         """
         Generate responses and cache attention and internal activations 
         """
         out = self.model.generate(
-                **self.input_tokens, 
-                max_new_tokens=20, # new tokens to generate 
-                use_cache=True, # caches key value matrices to speed up decoding 
-                cache_implementation="quantized",
+                input_tokens,  
+                max_new_tokens=max_new_tokens, # new tokens to generate 
+                use_cache=use_cache, # caches key value matrices to speed up decoding 
+                cache_implementation=cache_implementation,
                 output_attention=True, # cache (L, H, N, N) matrix 
                 output_hidden_states=True, # cache (L, N, d),
         )
-        self.attention = out.attention
-        self.hidden_states = out.hidden_states 
+        
+        return out.attention, out.hidden_states
 ```
 Now, we compute the attention-weighted value vectors. Practically, this may be more challenging since materializing the full $(L, H, N, N)$ matrix can be extremely memory-intensive but unavoidable. It might be worth batching the computation of the OV circuit by iterating through the model parameters to computing the $XW_{V}W_{O}$ and deleting the unused weights to prevent excessive peak memory.[^2]
 ```python
@@ -157,16 +160,46 @@ Now, we compute the attention-weighted value vectors. Practically, this may be m
             contribs.append(contrib)
             del W_OV, W_V, W_O, x 
 
-        full_contribs = torch.stack(contribs, dim=0)
+        full_contribs = torch.stack(contribs.view(num_heads, -1, d_model), dim=0)
         return full_contribs 
     
-    def compute_attention_write(): 
+    def compute_attention_write(self, value_vectors: torch.Tensor) -> torch.Tensor: 
+        """
+        Weight each value vector with the respective attention weights. Right now,
+        - attention is saved as (L, H, N, N) matrix 
+        - value vectors are (L, H, N, d) matrix
+        """
+
+        attention_writes = []
+        for i, attn in enumerate(self.attention): 
+            w = torch.einsum("hmn,hnd->hmd", attn, value_vector[i])
+            attention_writes.append(w)
         
+        return torch.stack(attention_writes, dim=0)
     
-    def compute_attention_write_proximity(self, contributions: torch.Tensor, residual_stream: torch.Tensor) -> torch.Tensor: 
-        """
-        Take contribution matrix that is (L, S, H, d) and score each head's L1 proximal contribution to the residual stream 
-        """
+    def attribute(self, inputs, outputs, model_name): 
+        # Initialize everything we need 
+        self._load_model()
+        self._tokenize_inputs()
+        self._capture_input_embeddings()
+
+        # Generate and cache attention and hidden states 
+        self.attention, self.hidden_states = self.generate(input_tokens=self.input_tokens)
+
+        # Compute attention write 
+        value_vectors = self.compute_OV_circuit()
+        attention_writes = self.compute_attention_write(value_vectors=value_vectors)
+
+        # Compute proximity of attention write to X^mid 
+
+        # Compute proximity of MLP write to x^out 
+        
+        mlp_prox = compute_proximity(mlp_write, self.hidden_states)
+        mlp_prox.mean(dim=1) # mean across seq dimension
+
+
+
+
 
 ```
 
