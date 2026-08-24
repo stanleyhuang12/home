@@ -4,6 +4,7 @@ $\textbf{Introduction.}$
 In this blog article, I aim to synthesize, and reconstitute all my studies on feature attribution in the summer of ’26 into my own mental framework. As part of this synthesis, I chose not use LLMs to conduct literature review, draft, conceptualize, or synthesize any of these ideas. Whenever LLMs were used, they played a minimal role in revision. I wanted to practice choosing, framing, and establishing context that I thought was important. 
 
 This primer provides an overview of feature attribution: 
+
 - An overview of the goals of feature attribution 
 - A discussion of the modernized version of feature attribution with respects to attributional interpretability
 - Aim to describe the broad of feature attribution methods for autoregressive language models, attribution contract.
