@@ -97,16 +97,17 @@ import contextlib
 # Assuming x and y are is (L, N, d_model) 
 def compute_proximity(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     """Computes L1 proximity."""
-    y_dist = y.sum(dim=-1)
-    diff_dist = (y - x).sum(dim=-1)
-    prox = torch.clamp(diff_dist - x_dist, min=0) 
+    y_dist = y.abs().sum(dim=-1)
+    diff_dist = (y - x).abs().sum(dim=-1)
+    prox = torch.clamp(diff_dist - y_dist, min=0) 
     return prox 
 
 @dataclass
 class FlashTrace: 
     inputs: str # input texts 
-    outputs: Optional[str] 
     model_name: str # HuggingFace model 
+    outputs: Optional[str] = None # output texts (optional if not forced decoding) 
+
 
     @contextlib.contextmanager
     def _cache_component_contributions(self): 
@@ -120,12 +121,12 @@ class FlashTrace:
         def hook_factory(layer_idx): 
             def hook_fn(modules, inputs, outputs): ## Later, the `register_forward_hook` takes a callable that intercepts inputs/outputs and performs some operations; returning a value actually modifies the computation so we don't return anything.  
                 store[f"mlp_{layer_idx}"] = outputs.detach().clone()
-                store2[f"mlp_pre_{layer_idx}"] = inputs.detach().clone()
+                store2[f"mlp_pre_{layer_idx}"] = inputs[0].detach().clone()
             return hook_fn  
         
         try: 
-            for layer in range(len(self.model.layers)): 
-                handle = self.model.model.layers.mlp.register_forward_hook(hook=hook_factory(layer))
+            for layer in range(len(self.model.model.layers)): 
+                handle = self.model.model.layers[layer].mlp.register_forward_hook(hook=hook_factory(layer))
                 handles.append(handle)
                 # register MLP pre forward hook (i.e., cache the inputs)
             yield store, store2 
@@ -137,37 +138,46 @@ class FlashTrace:
 
     def _load_model(self): 
         """Load HuggingFace model."""
-        self.model = AutoModelForCausalLM.from_pretrained(self.model_name) 
+        self.model = AutoModelForCausalLM.from_pretrained(self.model_name, attn_implementation="eager") 
+        self.model.eval()
         self.tokenizer = AutoTokenizer.from_pretrained(self.model_name)
 
-    def _tokenize_inputs(self) -> torch.Tensor: 
+    def _tokenize_inputs(self): 
         """Tokenize input features."""
-        self.input_tokens = self.tokenizer.encode(self.inputs)
+        self.input_tokens = self.tokenizer.encode(self.inputs, return_tensors="pt")
         
 
     def _capture_input_embeddings(self): 
         """
         Capture input embeddings of the model.
         """
-        self.init_embeddings = self.model.get_input_embeddings()(self.input_tokens) # Note that `.get_input_embeddings` returns W_embed, a torch parameter module which takes input tokens and maps to their respective input embeddings.
+        self.input_embeddings = self.model.get_input_embeddings()(self.input_tokens) # Note that `.get_input_embeddings` returns W_embed, a torch parameter module which takes input tokens and maps to their respective input embeddings.
 
-    def generate(self, input_tokens, max_new_tokens=20, use_cache=True, cache_implementation="quantized"): 
+    @torch.no_grad()
+    def generate(self, input_tokens, max_new_tokens=20, use_cache=True): 
         """
         Generate responses and cache attention and internal activations 
         """
-        with _cache_component_contributions() as mlp_cache, x_mid_cache: 
-            out = self.model.generate(
-                    input_tokens,  
-                    max_new_tokens=max_new_tokens, # new tokens to generate 
-                    use_cache=use_cache, # caches key value matrices to speed up decoding 
-                    cache_implementation=cache_implementation,
-                    output_attention=True, # cache (L, H, N, N) matrix 
-                    output_hidden_states=True, # cache (L, N, d),
+        self.full_ids = self.model.generate(
+                input_tokens,  
+                max_new_tokens=max_new_tokens, # new tokens to generate 
+                use_cache=use_cache, # caches key value matrices to speed up decoding
+                do_sample=False,
+        )
+
+        with self._cache_component_contributions() as (mlp_cache, x_mid_cache): 
+            out = self.model(
+                    self.full_ids,
+                    output_attentions=True, # cache (L, H, N, N) matrix 
+                    output_hidden_states=True, # cache (L+1, N, d)
             )
             self.mlp_cache = mlp_cache 
             self.x_mid_cache = x_mid_cache 
+            
+            attention = torch.stack(out.attentions).squeeze(1) # (L, H, N, N)
+            hidden_states = torch.stack(out.hidden_states).squeeze(1) # (L+1, N, d)
 
-        return out.attention, out.hidden_states
+        return attention, hidden_states
 ```
 Now, we compute the attention-weighted value vectors. Practically, this may be more challenging since materializing the full $(L, H, N, N)$ matrix can be extremely memory-intensive but unavoidable. It might be worth batching the computation of the OV circuit by iterating through the model parameters to computing the $XW_{V}W_{O}$ and deleting the unused weights to prevent excessive peak memory.[^2]
 
@@ -187,14 +197,15 @@ Now, we compute the attention-weighted value vectors. Practically, this may be m
         contribs = []
         for i, layer in enumerate(self.model.model.layers): 
             W_V = layer.self_attn.v_proj.weight.T.reshape(d_model, num_heads, d_head)
-            W_O = layer.self_attn.o_proj.weight.T.reshape(d_head, num_heads, d_model)
-            x = self.input_embeddings if i == 0 else self.hidden_states[i-1]
-            W_OV = torch.einsum("inh,hno->ino", W_V, W_O)
-            contrib = torch.einsum("si,ino->sno", x, W_OV)
-            contribs.append(contrib)
+            W_O = layer.self_attn.o_proj.weight.T.reshape(num_heads, d_head, d_model)
+            x = self.hidden_states[i]
+            x = layer.input_layernorm(x) # layer normalization 
+            V = torch.einsum("nd,dhk->nhk", x, W_V) # currently x: N, d_model; W_V: d_model, n_heads, d_head; we desire N, n_heads, d_head 
+            W_OV = torch.einsum("nhk,hkd->hnd", V, W_O) # currently v: N, n_heads, d_head; W_O: n_heads, d_head, d_model; we desire num_heads, N, d_model 
+            contribs.append(W_OV)
             del W_OV, W_V, W_O, x 
 
-        full_contribs = torch.stack(contribs.view(num_heads, -1, d_model), dim=0)
+        full_contribs = torch.stack(contribs, dim=0)
         return full_contribs 
 
     def compute_x_mid(self) -> torch.Tensor: 
@@ -203,8 +214,8 @@ Now, we compute the attention-weighted value vectors. Practically, this may be m
         """
         x_mid = []
 
-        for _, x in sorted(self.x_mid_cache.items()): 
-            x_mid.append(torch.tensor(x))
+        for _, x in self.x_mid_cache.items(): 
+            x_mid.append(x.squeeze(0))
         
         self.x_mid = torch.stack(x_mid, dim=0)
         return self.x_mid
@@ -214,26 +225,30 @@ Now, we compute the attention-weighted value vectors. Practically, this may be m
         Takes the MLP store dictionary and organize it into a tensor object. 
         """
         mlp_contributions = []
-        for _, c in sorted(self.mlp_cache.items()): 
-            mlp_contributions.append(torch.tensor(c)) 
+        for _, c in self.mlp_cache.items(): 
+            mlp_contributions.append(c.squeeze(0)) 
         
         self.mlp_write = torch.stack(mlp_contributions, dim=0)
         return self.mlp_write 
     
-    def compute_attention_write(self, value_vectors: torch.Tensor) -> torch.Tensor: 
+    def compute_attention_write(self, value_vectors:torch.Tensor, target_idx:int=-1) -> torch.Tensor: 
         """
         Weight each value vector with the respective attention weights. Right now,
         - attention is saved as (L, H, N, N) matrix 
         - value vectors are (L, H, N, d) matrix
+
+        Note: The reason we iterate through the layer to compute attention write is due to peak memory issues. A full operation with a L, H, N, N, d can be very memory-intensive. 
         """
-        attention_writes = []
-        for i, attn in enumerate(self.attention): 
-            w = torch.einsum("hmn,hnd->hmd", attn, value_vector[i])
-            attention_writes.append(w.detach()) 
-        
-        return torch.stack(attention_writes, dim=0)
-    
-    def attribute(self, inputs, outputs, model_name): 
+        per_layer = []
+        for l in range(len(self.model.model.layers)):
+            a = self.attention[l][:, target_idx, :]
+            r = torch.einsum("hn,hnd->hnd", a, value_vectors[l])  # (H,N,d)
+            prox = compute_proximity(r, self.x_mid[l][target_idx]) # (H,N)
+            per_layer.append(prox.mean(dim=0)) # (N,) mean across head dimension
+        C = torch.stack(per_layer)    
+        return C 
+            
+    def attribute(self): 
         # Initialize everything we need 
         self._load_model()
         self._tokenize_inputs()
@@ -242,26 +257,29 @@ Now, we compute the attention-weighted value vectors. Practically, this may be m
         # Generate and cache attention and hidden states 
         self.attention, self.hidden_states = self.generate(input_tokens=self.input_tokens)
 
-        # Compute attention write 
+        # We compute attention write and proximity of attention write to x_{mid} all in the `self.compute_attention_write` function
         value_vectors = self.compute_OV_circuit()
-        attention_write = self.compute_attention_write(value_vectors=value_vectors)
-
-        # Compute proximity of attention write to x^{mid} 
         x_mid = self.compute_x_mid()
-        x_mid = x_mid.unsqueeze(dim=1)
-        attention_prox = compute_proximity(attention_write, x_mid) # Note that attention write is a tensor of shape (L, H, N, d), while x_mid is (L, N, d), we need to unsqueeze at dim=0 which allows us to broadcastable operations 
-
-        attention_prox = attention_prox.mean(dim=1) # mean across head dimension, attention prox is now (L, N)
+        attn_prox  = self.compute_attention_write(value_vectors=value_vectors) 
        
         # Compute proximity of MLP write to x^{out} 
         mlp_write = self.compute_mlp_write()
-        mlp_prox = compute_proximity(mlp_write, self.hidden_states)
-        mlp_prox.mean(dim=1) # mean across seq dimension, now (L, )
+        mlp_prox = compute_proximity(mlp_write, self.hidden_states[1:])
 
-        phi = (mlp_prox[:, None] * attention_prox).sum(dim=0) # (N,)
+        # Before we finish, we need to normalize attn_prox against inflow of residual bypass connections; here, it happens to be the intermediate hidden states
+        resid_mid = compute_proximity(self.hidden_states[:-1], self.x_mid)  # (L,N)
+        attn_total = attn_prox.sum(dim=-1) # sum over source axis to yield a (L, N)
+        attn_contrib = attn_prox / (resid_mid + attn_total + 1e-9).unsqueeze(dim=-1) 
+        
+        # Finally, we also need to normalize the mlp_prox against inflow of residual bypass connections; here, it happens to be x^mid
+        resid_mid  = compute_proximity(self.hidden_states[:-1][:, -1], self.x_mid[:, -1])  # (L,)
+        attn_total = attn_prox.sum(dim=-1) # (L,)
+        attn_contrib = attn_prox / (resid_mid + attn_total + 1e-9)[:, None]  # (L,N)
+
+        mlp_contrib = w[:, -1] # (L,)
+        phi = (mlp_contrib[:, None] * attn_contrib).sum(dim=0)  # (N,)
 
         return phi 
-
 
 
 ```
@@ -320,8 +338,26 @@ I suppose that I should have to preface here that I am by no means an attributio
 
 - **Downstream implications for monitoring and human understanding.** I am particularly biased in my past research experience to focus on translational sciences. Attributional interpretability could be actionable [(Orgad et al. 2026)](https://arxiv.org/abs/2605.11161) by revealing insights to us that inform our understanding of the world,  scientific application, and guide how we reconfigure and re-shape agent behaviors. Ultimately, attributional interpretability has an inherently human end: we want to derive actionable insights for the end user. What are some potential human-AI interaction applications that could benefit from feature attribution? How can vanilla chatbot interfaces also incorporate these methods – could these augmented applications improve how we work and learn? Could we design methods to improve attribution computational efficiency during test-time by streaming attribution simultaneously during inference. Some of these are very speculative questions, but I think there is something there.  
 
-[^1]: Matrix rollouts are computed via chained matrix multiplications $\tilde{A}{^L} = \tilde{A}^{L-1}\dots \tilde{A}^0$. There are different variations of matrix rollouts where one injects an identity matrix as an indication of self-contribution $\tilde{A}^{\ell}=0.5I + 0.5A^\ell$. Some methods simply use $\tilde{A}^\ell = A^\ell.$ Heads are typically fused by taking the average of the entries head-wise. 
+[^1]: Matrix rollouts are computed via chained matrix multiplications $\tilde{A}{^L} = \tilde{A}^{L-1}\dots \tilde{A}^0$. There are different variations of matrix rollouts where which resembles self-contribution $\tilde{A}^{\ell}=0.5I + 0.5A^\ell$. Some methods simply use $\tilde{A}^\ell = A^\ell.$ Heads are typically fused by taking the average.
 
-[^2]: Additionally, production-ready models may have a greater number of query matrices than key or value matrices ($N_Q \geq N_{KV}$) as in the case of [Grouped Query Attention (GQA)](https://arxiv.org/pdf/2305.13245) or [Multi-Head Latent Attention (MLA)](https://arxiv.org/pdf/2502.07864). As such, one would have to expand the number of key-value heads via `.repeat_interleave` function. 
+[^2]: Additionally, production-ready models may have a greater number of query matrices than key or value matrices ($N_Q \geq N_{KV}$) as in the case of [Grouped Query Attention (GQA)](https://arxiv.org/pdf/2305.13245) or [Multi-Head Latent Attention (MLA)](https://arxiv.org/pdf/2502.07864). This is a strategy to exploit the computational efficiency afforded with key value cache. For us, we would have to expand the number of key-value heads via `.repeat_interleave` function. So, a properly expanded version is as follows: 
+    ```python 
+
+    num_heads = self.model.config.num_attention_heads
+    kv_heads = self.model.config.num_key_value_heads
+
+    q_ratio = num_heads // kv_heads 
+    d_head = d_model // num_heads 
+
+    W_V = layer.self_attn.v_proj.weight.T.reshape(d_model, kv_heads, d_head)
+    W_O = layer.self_attn.o_proj.weight.T.reshape(kv_heads, d_head, d_model)  
+
+    # ..... the rest of the code continues as follows; where we do v = x @ W_V ..... 
+
+    # here we differ because we need to expand V
+
+    v_expanded = v.repeat_interleave(q_ratio)
+    ```
+    
 
 [^3]: It is well-established that plausibility and faithfulness can be diametrically operationalized. Much work using perturbation and ablations to estimate causal relevance has disentangled faithfulness and plausibility. But, a more subtle and nascent debate is emerging on whether causal importance should be used to define faithfulness. [Gur-Arieh et al.](https://arxiv.org/pdf/2605.25052) argue that some reasoning steps may have little casual influence on the output but accurately describes the internal reasoning process. Moreover, some context can have casually influence the output but are fabricated and do not accurately describe the internal reasoning process. I use casual faithfulness to describe causal importance, but not Gur-Arieh's faithfulness.
