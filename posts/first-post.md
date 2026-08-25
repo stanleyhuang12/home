@@ -284,6 +284,26 @@ Now, we compute the attention-weighted value vectors. Practically, this may be m
 
 ```
 
+Note that the reshape above assumes one value head per query head. Production models
+usually have fewer, so the key-value heads have to be expanded before `W_O` can be
+applied per query head:
+
+```python
+num_heads = self.model.config.num_attention_heads
+kv_heads = self.model.config.num_key_value_heads
+
+q_ratio = num_heads // kv_heads
+d_head = d_model // num_heads
+
+W_V = layer.self_attn.v_proj.weight.T.reshape(d_model, kv_heads, d_head)
+W_O = layer.self_attn.o_proj.weight.T.reshape(kv_heads, d_head, d_model)
+
+# ..... the rest of the code continues as before; where we do v = x @ W_V .....
+
+# here we differ because we need to expand V
+v_expanded = v.repeat_interleave(q_ratio)
+```
+
 
 ### Gradient-based approaches 
 Gradient-based approaches for feature attribution uses gradients to compute input saliency. In this sense, these approaches provide a  *causal* view of input saliency, especially compared to context mixture approaches. To ground our conceptual of what gradient-based approaches offer us, we turn to Taylor series approximations. Taylor series approximations are finite sum of n-degree derivatives evaluated at a given point. Higher-order approximation provides better approximations to a complex, non-linear function.  
@@ -312,7 +332,7 @@ $$
 
 LLMs are deep neural networks composed of modules that perform linear and nonlinear computation to map input features (x) to the outputs (y). One way of thinking of these networks is abstracting the internal complexity and thinking of the functions as one amorphous, complex non-linear transformation. Geometrically, we can view the transformation as points moving along a curved, multidimensional manifold. As such, we can approximate the functional relationship around an analytic point with an approximate Taylor series expansion. Under a local linearity assumption, we can write a first-order Taylor approximation of the network behavior. In line with a geometric view, this is akin to fitting a tangent line at the point, where the slope of the tangent line is the first order derivative of the function evaluated at that point. In essence, the local linearity assumption allows us to zoom into the local neighborhood to describe the linear dependencies. 
 
-We can also adopt the view of gradients as estimates of causal influence of output given small perturbations to input features. Imagine if we make an infinitesimal nudge to the input features, how does that affect the output features? The **Jacobian gradient** of a function $\mathcal{F}:\mathbb{R}^n \rightarrow \mathbb{R}^m$ is an $m{\times}n$ matrix that describe local estimate of the influence mapping between inputs and outputs. The row entries, $m$ denotes how all input features affect one scalar value of the output. The column entries describe a given $n$-th input feature's influence over the output feature  its influence over the output features. [Maxime Roebyns](https://maximerobeyns.com/of_vjps_and_jvps) provides a very good intuitive explanation around Jacobian. We can obtain a saliency map over the $m$ input features by projecting the input features onto the Jacobian matrix $\phi_{m} = \mathrm{x}^T_{m}J$.   
+We can also adopt the view of gradients as estimates of causal influence of output given small perturbations to input features. Imagine if we make an infinitesimal nudge to the input features, how does that affect the output features? The **Jacobian gradient** of a function $\mathcal{F}:\mathbb{R}^n \rightarrow \mathbb{R}^m$ is an $m{\times}n$ matrix that describe local estimate of the influence mapping between inputs and outputs. The row entries, $m$ denotes how all input features affect one scalar value of the output. The column entries describe a given $n$-th input feature's influence over the output feature  its influence over the output features. [Maxime Roebyns](https://maximerobeyns.com/of_vjps_and_jvps) provides intuitive explanation around application of Jacobian gradients in Jacobian-vector (JVP) and vector-Jacobian (VJP) products. For our work, we can obtain a saliency map over the $m$ input features by projecting the input features onto the Jacobian matrix, like so $\phi_{m} = \mathrm{x}^T_{m}J$.   
 
 In general, gradient approaches perform better than context-mixture approaches with respects to causal faithfulness[^3]. So, if we were to ablate a certain highly-ranked input feature, we should see large drops in the output logit or probability distributions. Gradient approaches can be decomposed into broad families such as vanilla Taylor approximations, path and integration-based, and modified backpropagation. 
 Vanilla Taylor approximation methods include [Input$\times$Gradient](https://arxiv.org/abs/1605.01713) which use gradients to score input relevance. Typically, their approach involves estimating the first-order or second-order approximation at a local neighborhood. The higher the order of approximation the more feature interaction dynamics the method can account for. These examples include Input$\times$Gradient, [Hessian$\times$Input](https://arxiv.org/abs/2002.04138), and [GradSHAP](https://arxiv.org/abs/1705.07874). 
@@ -338,26 +358,8 @@ I suppose that I should have to preface here that I am by no means an attributio
 
 - **Downstream implications for monitoring and human understanding.** I am particularly biased in my past research experience to focus on translational sciences. Attributional interpretability could be actionable [(Orgad et al. 2026)](https://arxiv.org/abs/2605.11161) by revealing insights to us that inform our understanding of the world,  scientific application, and guide how we reconfigure and re-shape agent behaviors. Ultimately, attributional interpretability has an inherently human end: we want to derive actionable insights for the end user. What are some potential human-AI interaction applications that could benefit from feature attribution? How can vanilla chatbot interfaces also incorporate these methods – could these augmented applications improve how we work and learn? Could we design methods to improve attribution computational efficiency during test-time by streaming attribution simultaneously during inference. Some of these are very speculative questions, but I think there is something there.  
 
-[^1]: Matrix rollouts are computed via chained matrix multiplications $\tilde{A}{^L} = \tilde{A}^{L-1}\dots \tilde{A}^0$. There are different variations of matrix rollouts where which resembles self-contribution $\tilde{A}^{\ell}=0.5I + 0.5A^\ell$. Some methods simply use $\tilde{A}^\ell = A^\ell.$ Heads are typically fused by taking the average.
+[^1]: Matrix rollouts are computed via chained matrix multiplications $\tilde{A}{^L} = \tilde{A}^{L-1}\dots \tilde{A}^0$. There are different variations of matrix rollouts which resembles self-contribution $\tilde{A}^{\ell}=0.5I + 0.5A^\ell$. Some methods simply use $\tilde{A}^\ell = A^\ell.$ Heads are typically fused by taking the average.
 
-[^2]: Additionally, production-ready models may have a greater number of query matrices than key or value matrices ($N_Q \geq N_{KV}$) as in the case of [Grouped Query Attention (GQA)](https://arxiv.org/pdf/2305.13245) or [Multi-Head Latent Attention (MLA)](https://arxiv.org/pdf/2502.07864). This is a strategy to exploit the computational efficiency afforded with key value cache. For us, we would have to expand the number of key-value heads via `.repeat_interleave` function. So, a properly expanded version is as follows: 
-    ```python 
-
-    num_heads = self.model.config.num_attention_heads
-    kv_heads = self.model.config.num_key_value_heads
-
-    q_ratio = num_heads // kv_heads 
-    d_head = d_model // num_heads 
-
-    W_V = layer.self_attn.v_proj.weight.T.reshape(d_model, kv_heads, d_head)
-    W_O = layer.self_attn.o_proj.weight.T.reshape(kv_heads, d_head, d_model)  
-
-    # ..... the rest of the code continues as follows; where we do v = x @ W_V ..... 
-
-    # here we differ because we need to expand V
-
-    v_expanded = v.repeat_interleave(q_ratio)
-    ```
-    
+[^2]: Additionally, production-ready models may have a greater number of query matrices than key or value matrices ($N_Q \geq N_{KV}$) as in the case of [Grouped Query Attention (GQA)](https://arxiv.org/pdf/2305.13245) or [Multi-Head Latent Attention (MLA)](https://arxiv.org/pdf/2502.07864). This is a strategy to exploit the computational efficiency afforded with key value cache. For us, we would have to expand the number of key-value heads via `.repeat_interleave`; see the expanded version below.
 
 [^3]: It is well-established that plausibility and faithfulness can be diametrically operationalized. Much work using perturbation and ablations to estimate causal relevance has disentangled faithfulness and plausibility. But, a more subtle and nascent debate is emerging on whether causal importance should be used to define faithfulness. [Gur-Arieh et al.](https://arxiv.org/pdf/2605.25052) argue that some reasoning steps may have little casual influence on the output but accurately describes the internal reasoning process. Moreover, some context can have casually influence the output but are fabricated and do not accurately describe the internal reasoning process. I use casual faithfulness to describe causal importance, but not Gur-Arieh's faithfulness.
