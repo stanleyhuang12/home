@@ -1,0 +1,306 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{title}} — Stanley Huang</title>
+<style>
+  :root {
+    --text: #1a1a1a;
+    --muted: #6a6a6a;
+    --link: #0b5cad;
+    --rule: #e4e4e4;
+    --bg: #ffffff;
+    --strong: black;
+    --accent: #8a3324;
+    --content-max: 680px;  /* the reading measure — text never exceeds this */
+    --note-w: 200px;       /* margin column that holds sidenotes */
+    --note-gap: 40px;      /* space between text and notes */
+  }
+
+  * { box-sizing: border-box; }
+  html { -webkit-text-size-adjust: 100%; }
+
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 16px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+
+  strong { color: var(--strong); font-weight: 800; }
+  a { color: var(--link); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  a:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; border-radius: 2px; }
+
+  /* Wide enough for text + margin column; the text itself stays at
+     --content-max, so prose never stretches across a large monitor. */
+  .post-wrap {
+    max-width: calc(var(--content-max) + var(--note-gap) + var(--note-w));
+    margin: 0 auto;
+    padding: 56px 28px 80px;
+  }
+  .back, .post-header, article { max-width: var(--content-max); }
+
+  .back { display: inline-block; font-size: 14px; color: var(--muted); margin-bottom: 32px; }
+
+  .post-header { margin-bottom: 32px; }
+  .post-header h1 {
+    font-family: Georgia, "Times New Roman", serif;
+    font-size: 27px;
+    font-weight: 600;
+    line-height: 1.3;
+    margin: 0 0 6px;
+  }
+  .post-header .meta { font-size: 14px; color: var(--muted); margin: 0; }
+
+  article p { margin: 0 0 18px; }
+  article h2 {
+    font-family: Georgia, "Times New Roman", serif;
+    font-size: 21px;
+    font-weight: 600;
+    margin: 40px 0 12px;
+    padding-bottom: 6px;
+    border-bottom: 1px solid var(--rule);
+  }
+  article h3 {
+    font-family: Georgia, "Times New Roman", serif;
+    font-size: 17px;
+    font-weight: 600;
+    margin: 30px 0 10px;
+  }
+  article ul, article ol { margin: 0 0 18px; padding-left: 22px; }
+  article li { margin-bottom: 8px; }
+
+  article blockquote {
+    margin: 0 0 18px;
+    padding: 2px 0 2px 16px;
+    border-left: 2px solid var(--rule);
+    color: var(--muted);
+  }
+  article blockquote blockquote { margin-bottom: 0; }
+
+  /* ----- Table of contents (written as [TOC] in the Markdown) ----- */
+  .toc {
+    margin: 0 0 36px;
+    padding: 14px 18px;
+    border-left: 2px solid var(--rule);
+    font-size: 14px;
+  }
+  .toc > ul { margin: 0; padding-left: 16px; }
+  .toc ul ul { padding-left: 16px; margin: 4px 0; }   /* ### nested under ## */
+  .toc li { margin-bottom: 4px; }
+  .toc a { color: var(--text); }
+  .toc a:hover { color: var(--link); }
+
+  /* The ¶ permalink beside each heading — hidden until the heading is hovered */
+  .headerlink {
+    color: var(--rule);
+    text-decoration: none;
+    margin-left: 8px;
+    font-weight: 400;
+    opacity: 0;
+    transition: opacity .15s;
+  }
+  h2:hover .headerlink, h3:hover .headerlink { opacity: 1; }
+  .headerlink:hover { color: var(--link); text-decoration: none; }
+
+  article img { max-width: 100%; height: auto; border-radius: 3px; display: block; }
+  article figure { margin: 24px 0; }
+  article figcaption { font-size: 14px; color: var(--muted); margin-top: 6px; }
+
+  /* Markdown tables */
+  .table-scroll { overflow-x: auto; margin: 0 0 20px; }
+  article table { border-collapse: collapse; width: 100%; font-size: 14.5px; }
+  article th, article td {
+    text-align: left;
+    vertical-align: top;
+    padding: 8px 12px 8px 0;
+    border-bottom: 1px solid var(--rule);
+  }
+  article th { font-weight: 600; border-bottom: 1px solid #c9c9c9; }
+
+  /* Relative size, so inline code tracks whatever contains it — body text,
+     a sidenote, a heading. Monospace runs visually large at a matched size,
+     so 0.9em is what actually looks equal to the surrounding prose. */
+  article code, .sidenote code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 0.9em;
+    background: #f5f5f5;
+    padding: 1px 4px;
+    border-radius: 3px;
+  }
+  article pre { background: #f7f7f6; padding: 14px 16px; border-radius: 4px; overflow-x: auto; }
+  /* Block code is pinned rather than relative — a fenced block should read the
+     same everywhere, not shrink because of where it sits. */
+  article pre code { background: none; padding: 0; font-size: 13.5px; }
+
+  /* Syntax highlighting (Pygments classes, emitted by codehilite).
+     Muted palette so code sits quietly next to the prose. */
+  .codehilite { background: #f7f7f6; border-radius: 4px; margin: 0 0 20px; }
+  .codehilite pre { margin: 0; background: none; }
+  .codehilite .c, .codehilite .c1, .codehilite .cm { color: #8a8a8a; font-style: italic; }
+  .codehilite .k, .codehilite .kn, .codehilite .kd, .codehilite .kc { color: #8a3324; font-weight: 600; }
+  .codehilite .ow, .codehilite .o  { color: #8a3324; }
+  .codehilite .s, .codehilite .s1, .codehilite .s2, .codehilite .sd, .codehilite .sb { color: #2c6e49; }
+  .codehilite .m, .codehilite .mi, .codehilite .mf { color: #7a4fbf; }
+  .codehilite .nf { color: #0b5cad; }
+  .codehilite .nc { color: #0b5cad; font-weight: 600; }
+  .codehilite .nd { color: #a06000; }
+  .codehilite .nb, .codehilite .bp { color: #0b5cad; }
+  .codehilite .nn { color: #1a1a1a; }
+  .codehilite .err { color: inherit; border: 0; }
+
+  /* ----- Cite this post ----- */
+  .cite {
+    max-width: var(--content-max);
+    margin-top: 56px;
+    padding-top: 10px;
+    border-top: 1px solid var(--rule);
+    position: relative;
+  }
+  .cite h2 {
+    font-family: Georgia, "Times New Roman", serif;
+    font-size: 15px;
+    font-weight: 600;
+    color: var(--muted);
+    margin: 0 0 10px;
+  }
+  .cite pre {
+    background: #f7f7f6;
+    padding: 14px 16px;
+    border-radius: 4px;
+    overflow-x: auto;
+    font-size: 13px;
+    line-height: 1.5;
+    margin: 0;
+  }
+  .cite-copy {
+    position: absolute;
+    top: 10px;
+    right: 0;
+    font: inherit;
+    font-size: 12.5px;
+    color: var(--muted);
+    background: none;
+    border: 1px solid var(--rule);
+    border-radius: 3px;
+    padding: 3px 10px;
+    cursor: pointer;
+  }
+  .cite-copy:hover { color: var(--link); border-color: var(--link); }
+
+  /* ----- Sidenotes -----
+     build.py rewrites Markdown footnotes into a marker plus a <span class="sidenote">
+     that floats out into the right margin, level with the sentence citing it. */
+  .sidenote-ref {
+    font-size: 11px;
+    vertical-align: super;
+    line-height: 0;
+    color: var(--link);
+    cursor: pointer;
+    padding: 0 1px;
+  }
+  .sidenote-toggle { display: none; }   /* the checkbox is never shown itself */
+
+  .sidenote {
+    float: right;
+    clear: right;
+    width: var(--note-w);
+    /* Pull it out of the text column and into the gutter. */
+    margin-right: calc(-1 * (var(--note-w) + var(--note-gap)));
+    margin-bottom: 16px;
+    font-size: 12.5px;
+    line-height: 1.5;
+    color: var(--muted);
+    text-align: left;
+  }
+  .sidenote-num {
+    color: var(--link);
+    font-size: 11px;
+    vertical-align: super;
+    line-height: 0;
+    margin-right: 4px;
+  }
+
+  /* No margin to spare — collapse notes and reveal one when its marker is tapped. */
+  @media (max-width: 1000px) {
+    .post-wrap { max-width: var(--content-max); }
+    .sidenote { display: none; }
+    .sidenote-toggle:checked + .sidenote {
+      display: block;
+      float: none;
+      width: 100%;
+      margin: 14px 0;
+      padding: 10px 14px;
+      border-left: 2px solid var(--rule);
+      background: #fafafa;
+    }
+    .sidenote-ref::after { content: "\00a0"; }
+  }
+
+  /* Display equations can overflow on narrow screens */
+  mjx-container[display="true"] { overflow-x: auto; overflow-y: hidden; padding: 2px 0; }
+  /* Math in a 200px-wide sidenote needs to wrap or scroll, not spill out. */
+  .sidenote mjx-container { max-width: 100%; overflow-x: auto; overflow-y: hidden; }
+
+  @media (max-width: 720px) {
+    .post-wrap { padding: 32px 20px 56px; }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    * { scroll-behavior: auto !important; }
+  }
+</style>
+</head>
+<body>
+  <div class="post-wrap">
+
+    <a class="back" href="../blog.html">&larr; All posts</a>
+
+    <header class="post-header">
+      <h1>{{title}}</h1>
+      <p class="meta">{{date}}</p>
+    </header>
+
+    <article>
+{{content}}
+    </article>
+
+    <section class="cite">
+      <h2>Cite this post</h2>
+      <button type="button" class="cite-copy" data-target="bibtex">Copy</button>
+      <pre><code id="bibtex">{{bibtex}}</code></pre>
+    </section>
+
+  </div>
+
+<script>
+/* Copy button for the BibTeX block. */
+document.querySelectorAll('.cite-copy').forEach(function (button) {
+  button.addEventListener('click', function () {
+    var text = document.getElementById(button.dataset.target).textContent;
+    navigator.clipboard.writeText(text).then(function () {
+      button.textContent = 'Copied';
+      setTimeout(function () { button.textContent = 'Copy'; }, 1500);
+    }).catch(function () {
+      button.textContent = 'Press ⌘C';
+    });
+  });
+});
+</script>
+
+<script>
+  window.MathJax = {
+    tex: {
+      inlineMath: [['$', '$']],
+      displayMath: [['$$', '$$']],
+      processEnvironments: true,
+      tags: 'ams'
+    },
+    options: { skipHtmlTags: ['script', 'noscript', 'style', 'textarea', 'pre', 'code'] }
+  };
+</script>
+<script defer src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+</body>
+</html>
