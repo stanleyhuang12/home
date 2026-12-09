@@ -260,7 +260,7 @@
 
     <header class="post-header">
       <h1>A primer on feature attribution for autoregressive language models</h1>
-      <p class="meta">August 24, 2026</p>
+      <p class="meta">December 8, 2026</p>
     </header>
 
     <article>
@@ -575,13 +575,13 @@ $$</p>
 <p>A $0$-th order approximation is simply a horizontal line at $x_0$; whereas, the first order approximation is as follows: 
 $$
 \begin{equation}
-    \mathcal{F}(x) \approx f(x_{0}) + \underbrace{f'(x_0)}_{\substack{\mathrm{Jacobian} \\ \mathrm{gradients}}}(x - x_{0})
+    \mathcal{F}(x) \approx f(x_{0}) + \underbrace{\nabla f(x_0)}_{\substack{\mathrm{Jacobian} \\ \mathrm{gradients}}}(x - x_{0})
 \end{equation}
 $$
 And, the second order-approximation is: 
 $$
 \begin{equation}
-\mathcal{F}(x) \approx f'(x_{0})(x-x_{0}) + \frac{1}{2}\underbrace{f''(x_0)}_{\substack{\mathrm{Hessian} \\ \mathrm{gradients}}}(x - x_0)^2
+\mathcal{F}(x) \approx f'(x_{0})(x-x_{0}) + \nabla f(x)(y-x) \frac{1}{2}\underbrace{\nabla^2(x_0)}_{\substack{\mathrm{Hessian} \\ \mathrm{gradients}}}(x - x_0)^2
 \end{equation}
 $$</p>
 <p><strong>Equation 1</strong>: We can use Jacobian and Hessian gradients for the first order and second order derivative, respectively. These are fairly simple to compute with Pytorch. </p>
@@ -619,7 +619,7 @@ Path-based and integration-based approaches generalize this vanilla Taylor appro
   title  = {{A primer on feature attribution for autoregressive language models}},
   author = {Stanley Huang},
   year   = {2026},
-  month  = {aug},
+  month  = {dec},
   url    = {https://example.com/posts/first-post.html},
   note   = {Blog post},
 }</code></pre>

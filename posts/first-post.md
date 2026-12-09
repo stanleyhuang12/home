@@ -318,13 +318,13 @@ $$
 A $0$-th order approximation is simply a horizontal line at $x_0$; whereas, the first order approximation is as follows: 
 $$
 \begin{equation}
-    \mathcal{F}(x) \approx f(x_{0}) + \underbrace{f'(x_0)}_{\substack{\mathrm{Jacobian} \\ \mathrm{gradients}}}(x - x_{0})
+    \mathcal{F}(x) \approx f(x_{0}) + \underbrace{\nabla f(x_0)}_{\substack{\mathrm{Jacobian} \\ \mathrm{gradients}}}(x - x_{0})
 \end{equation}
 $$
 And, the second order-approximation is: 
 $$
 \begin{equation}
-\mathcal{F}(x) \approx f'(x_{0})(x-x_{0}) + \frac{1}{2}\underbrace{f''(x_0)}_{\substack{\mathrm{Hessian} \\ \mathrm{gradients}}}(x - x_0)^2
+\mathcal{F}(x) \approx f'(x_{0})(x-x_{0}) + \nabla f(x)(y-x) \frac{1}{2}\underbrace{\nabla^2(x_0)}_{\substack{\mathrm{Hessian} \\ \mathrm{gradients}}}(x - x_0)^2
 \end{equation}
 $$
 
